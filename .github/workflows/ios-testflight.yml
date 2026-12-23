@@ -1,0 +1,120 @@
+# Builder PÚBLICO del iOS de DynWork (app móvil). Este repo NO tiene el código: se trae el commit del repo
+# privado dynapps-es/dynwork-mobile, compila en un runner macOS (gratis solo en repos públicos) y lo sube a
+# TestFlight. Mismo modelo que el builder de la app inBuilt (indawsodoo/instaladores-app-builder).
+#
+# El código privado se trae con git init + fetch del sha/ref, mandando el token como cabecera
+# "Authorization: Basic" ENMASCARADA (nunca en la URL ni en .git/config); solo ese paso lo ve.
+# Toda la lógica de build/firma/subida es del código traído: `bun script/testflight.ts`
+# (script/asc.ts + signing.ts + ios.ts). Aquí solo se inyectan las credenciales y se invoca.
+#
+# Disparo: workflow_dispatch (a mano) o repository_dispatch (lo lanza el privado al crear un tag). NUNCA por
+# push/commit — los minutos de macOS son caros.
+#
+# Secrets (environment "release" de ESTE repo). Son los MISMOS items del vault 1Password "Dynwork Mobile" que usa
+# el builder de inBuilt (DynWork e inBuilt comparten el equipo Apple 9U2YABY5RU y la misma .p8 dynwork-testflight):
+#   SOURCE_READ_TOKEN         PAT fine-grained de solo-lectura (Contents:read) sobre dynapps-es/dynwork-mobile
+#   ASC_KEY_P8_BASE64         la API key .p8 (dynwork-testflight, RG46D4AWND) en base64
+#   ASC_KEY_ID                RG46D4AWND
+#   ASC_ISSUER_ID             1a722a11-ddda-4893-96f4-bbf8d559418c
+#   ASC_TEAM_ID               9U2YABY5RU
+#   ASC_APP_ID                Apple ID numérico de DynWork en App Store Connect (el ÚNICO valor propio de DynWork)
+#   IOS_DIST_CERT_P12_BASE64  el .p12 "Apple Distribution identity INDAWS (9U2YABY5RU)" en base64
+#   IOS_DIST_CERT_PASSWORD    su password
+#
+# Nota: se REUTILIZA la identidad de distribución del .p12 (el workflow lo convierte a los distribution-key.pem /
+# distribution.cer que espera signing.ts). Sin ella, signing.ts emitiría un cert nuevo en cada run y agotaría el
+# límite de Apple.
+name: iOS TestFlight (builder)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Rama o tag del privado (ej. main o v0.5.3)"
+        required: true
+        default: main
+        type: string
+      sha:
+        description: "Commit SHA a compilar (vacío = HEAD de ref)"
+        required: false
+        type: string
+      build_number:
+        description: "Build number (vacío = 1 + el mayor que ya hay en TestFlight)"
+        required: false
+        type: string
+  repository_dispatch:
+    types: [ios-testflight]
+
+env:
+  SOURCE: "https://github.com/dynapps-es/dynwork-mobile.git"
+  BUN_VERSION: "1.4.4"
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - name: Traer el commit del repo privado
+        env:
+          SRC_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          IN_REF: ${{ github.event.inputs.ref || github.event.client_payload.ref }}
+          IN_SHA: ${{ github.event.inputs.sha || github.event.client_payload.sha }}
+        run: |
+          test -n "$SRC_TOKEN" || { echo "::error::falta SOURCE_READ_TOKEN en el environment release"; exit 1; }
+          REF="${IN_REF:-main}"
+          auth="$(printf 'x-access-token:%s' "$SRC_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          git init --quiet .
+          if [ -n "$IN_SHA" ]; then TARGET="$IN_SHA"; else TARGET="$REF"; fi
+          git -c http.extraHeader="Authorization: Basic $auth" fetch --depth 1 "$SOURCE" "$TARGET"
+          git checkout --quiet FETCH_HEAD
+          if [ -n "$IN_SHA" ]; then
+            test "$(git rev-parse HEAD)" = "$IN_SHA" || { echo "::error::HEAD $(git rev-parse HEAD) != $IN_SHA"; exit 1; }
+          fi
+          echo "Compilando $(git rev-parse HEAD) (ref $REF)"
+
+      - name: Node (versión de .nvmrc)
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+
+      - name: Instalar bun y dependencias
+        run: |
+          npm install --global "bun@${BUN_VERSION}"
+          bun install --frozen-lockfile
+
+      - name: Credenciales de App Store Connect (.p8 + identidad de distribución desde el .p12)
+        env:
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+        run: |
+          dir="$HOME/.config/dynwork/asc"
+          mkdir -p "$dir"; chmod 700 "$dir"
+          for v in ASC_KEY_P8_BASE64 P12_BASE64 P12_PASSWORD; do
+            eval "test -n \"\$$v\"" || { echo "::error::$v no está definido en el environment release"; exit 1; }
+          done
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$dir/AuthKey.p8"
+          P12="$RUNNER_TEMP/dist.p12"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+          # El .p12 de Apple usa RC2-40-CBC -> OpenSSL 3 necesita -legacy. Lo partimos en lo que espera signing.ts:
+          # la clave privada (PEM sin cifrar) y el certificado (DER .cer).
+          openssl pkcs12 -legacy -in "$P12" -nocerts -nodes -passin pass:"$P12_PASSWORD" -out "$dir/distribution-key.pem"
+          openssl pkcs12 -legacy -in "$P12" -clcerts -nokeys -passin pass:"$P12_PASSWORD" -out "$RUNNER_TEMP/dist-cert.pem"
+          openssl x509 -in "$RUNNER_TEMP/dist-cert.pem" -outform der -out "$dir/distribution.cer"
+          chmod 600 "$dir/AuthKey.p8" "$dir/distribution-key.pem" "$dir/distribution.cer"
+          rm -f "$P12" "$RUNNER_TEMP/dist-cert.pem"
+          echo "ASC_KEY_PATH=$dir/AuthKey.p8" >> "$GITHUB_ENV"
+
+      - name: Compilar y subir a TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          ASC_APP_ID: ${{ secrets.ASC_APP_ID }}
+          IN_BN: ${{ github.event.inputs.build_number || github.event.client_payload.build_number }}
+        run: |
+          args=()
+          [ -n "$IN_BN" ] && args=(--build-number "$IN_BN")
+          bun script/testflight.ts "${args[@]}"
